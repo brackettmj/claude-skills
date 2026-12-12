@@ -88,6 +88,26 @@ PATH`), `flags_before_subcommand` names the value-less ones allowed before the
 verb, and `forbidden_flags` adds denials. `bash` and `python3` only take a
 `"mode"`. A policy that fails to load or validate denies every call.
 
+### Testing scripts in a sandbox
+
+Running a script the session wrote is the same as ungated Bash: it writes `git
+push` into a file and runs the file. So `bash FILE` stays denied. A policy can
+instead add:
+
+```json
+"sandbox-run.sh": {"mode": "sandboxed", "root": "~/project/bin", "scratch": "~/project"}
+```
+
+The run may then call `/full/path/to/scripts/sandbox-run.sh FILE [ARGS]` for a
+FILE under `root`. The gate checks the exact wrapper path and the resolved file
+path (symlinks and `../` can't leave `root`). The wrapper checks again, then
+runs the script in bubblewrap: no network, filesystem read-only, `/run` and
+`/tmp` empty (the user D-Bus socket in `/run` would let `systemd-run --user`
+escape), `~/.ssh` and similar masked, empty environment, 60 s and 16 KB of
+output. `scratch` is swapped for a throwaway copy, so the script sees its usual
+paths and every write disappears. Needs `bwrap`. `root` may not be `/`.
+`tests/test-sandbox.sh` checks each of those against a control run outside the box.
+
 **Keep the policy, and the plugin, somewhere the gated run can't write.** A run
 with Write or Edit access to the policy file can widen its own gate. Put the
 policy outside the run's working directory, or don't give the run Write.

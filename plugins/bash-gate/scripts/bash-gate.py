@@ -45,6 +45,15 @@ no policy can turn them off:
   * no command whose job is running other commands (find, xargs, env, sudo, ...)
   * per-command forbidden flags (date -s, git -c) that apply even if a policy
     leaves them out
+
+Sandboxed mode
+--------------
+A policy entry `"sandbox-run.sh": {"mode": "sandboxed", "root": DIR,
+"scratch": DIR}` lets a run execute a script under `root`, but only through
+scripts/sandbox-run.sh called by its exact path, which runs it in bubblewrap with
+no network, a read-only filesystem and a throwaway copy of `scratch`. This is how
+a run tests a script it wrote. Without the sandbox, running its own scripts
+would be ungated Bash: it writes `git push` into a file and runs the file.
 """
 
 import json
@@ -79,13 +88,16 @@ NEVER_ALLOW = {
     "fish", "ksh", "csh", "tcsh", "perl", "ruby", "node", "awk", "gawk", "mawk",
     "sed", "tee", "dd", "cp", "mv", "rm", "ssh", "scp", "rsync", "curl", "wget",
     "nc", "ncat", "socat", "make", "npm", "npx", "pip", "pip3", "python",
+    "bwrap", "unshare", "nsenter", "systemd-run", "chroot", "flatpak",
 }
 
 # Interpreters that may appear only in a fixed, non-executing mode.
 MODES = {
     "bash": "syntax-check",      # bash -n FILE...
     "python3": "py-compile",     # python3 -m py_compile FILE...
+    "sandbox-run.sh": "sandboxed",  # HERE/sandbox-run.sh FILE under the policy's root
 }
+SANDBOX = os.path.realpath(os.path.join(HERE, "sandbox-run.sh"))
 
 # Flags denied on these commands whatever the policy says. A policy can add to
 # a command's forbidden flags but not remove these.
@@ -142,6 +154,13 @@ def load_policy() -> dict:
                     f"policy {path}: '{name}' runs code, so it is allowed only with "
                     f"\"mode\": \"{MODES[name]}\"."
                 )
+            if name == "sandbox-run.sh":
+                for key in ("root", "scratch"):
+                    val = spec.get(key)
+                    if not isinstance(val, str) or not os.path.isdir(os.path.expanduser(val)):
+                        deny(f"policy {path}: sandboxed mode needs \"{key}\" set to an existing directory.")
+                if os.path.realpath(os.path.expanduser(spec["root"])) == "/":
+                    deny(f"policy {path}: sandbox root may not be /.")
             continue
         if name in NEVER_ALLOW:
             deny(
@@ -188,6 +207,20 @@ def check_python(parts: list) -> None:
         deny("python3 -m is allowed only for py_compile. Every other module runs code.")
 
 
+def check_sandbox(parts: list, spec: dict) -> None:
+    # By exact path, not name: a file called sandbox-run.sh anywhere else is
+    # not the sandbox. The wrapper re-checks the root itself; this check is
+    # here so the model gets a clear reason instead of a wrapper error.
+    if os.path.realpath(parts[0]) != SANDBOX:
+        deny(f"sandbox-run.sh is allowed only as {SANDBOX} FILE.")
+    if len(parts) < 2 or parts[1].startswith("-"):
+        deny("sandbox-run.sh needs a script path as its first argument.")
+    root = os.path.realpath(os.path.expanduser(spec["root"]))
+    target = os.path.realpath(parts[1])
+    if not target.startswith(root + os.sep) or not os.path.isfile(target):
+        deny(f"sandbox-run.sh runs only existing files under {root}.")
+
+
 def verdict(command: str, commands: dict) -> None:
     """Allow by returning, deny by exiting 2."""
     if not command or not command.strip():
@@ -231,6 +264,8 @@ def verdict(command: str, commands: dict) -> None:
         return check_bash(parts)
     if head == "python3":
         return check_python(parts)
+    if head == "sandbox-run.sh":
+        return check_sandbox(parts, spec)
 
     if spec.get("args") == "any":
         return
